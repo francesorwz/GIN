@@ -54,11 +54,15 @@ Faça o mesmo percurso duas vezes, mantendo a câmera, o horário e o restante d
 - Para voltar, feche o GIN e use o executável da instalação anterior. O progresso posterior não é sincronizado.
 - Os relatórios em `bancada` são locais. Remova informações pessoais e caminhos antes de compartilhar um log.
 
-## Código e créditos
+## Contribuidores
+
+**[@francesorwz](https://github.com/francesorwz)** criou o projeto GIN, mantém este fork e conduz os testes de uso que orientam os perfis do Hub.
+
+O GIN nasce do trabalho de [skuza e colaboradores do VODKA](https://github.com/skuza-oss/vodka), da comunidade LarpCity e de [Elzu400 e colaboradores do port Ivy Bridge](https://github.com/Elzu400/vodka-ivybridge). A [proposta de Koaio](https://github.com/skuza-oss/vodka/pull/3318) ajudou a orientar os testes da fila de leitura. O desenvolvimento contou com assistência do Codex.
+
+## Código e licença
 
 O motor e o lançador de perfis usam Rust. O Hub usa C# e Windows Forms. Os relatórios opcionais usam Python. Os shaders de substituição usam HLSL. Veja [como compilar e validar](gin/BUILD.md), a [documentação do VODKA](README-VODKA.md) e a [licença GPL-3.0](LICENSE).
-
-Créditos a [skuza e colaboradores do VODKA](https://github.com/skuza-oss/vodka), à comunidade LarpCity e a [Elzu400 e colaboradores do port Ivy Bridge](https://github.com/Elzu400/vodka-ivybridge). A comparação de leitores foi informada pela [proposta de Koaio](https://github.com/skuza-oss/vodka/pull/3318) e por relatos de streaming. A implementação do GIN preserva dois leitores principais e só antecipa ajuda com ambos ocupados. Desenvolvimento com assistência do Codex.
 
 Projeto independente. Não inclui o jogo, seus arquivos, saves, caches pessoais ou binários proprietários dos SDKs. Cada pessoa fornece sua própria cópia compatível, compila o programa e gera o próprio cache de shaders na sua máquina.
 
