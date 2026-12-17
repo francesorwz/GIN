@@ -7,6 +7,10 @@
 //! overlap there.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+static LAB_PRESENTS: AtomicU64 = AtomicU64::new(0);
+pub fn lab_present_intervals() -> u64 {
+    LAB_PRESENTS.load(Ordering::Relaxed)
+}
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -2433,7 +2437,9 @@ fn checked_device(
             }
             #[cfg(feature = "aftermath")]
             crate::aftermath::enable();
-            crate::nvprofile::apply();
+            // IvyLab never writes a persistent driver profile on device creation.
+            // Keep VODKA's explicit, separate nvprofile subcommand available.
+            tracing::debug!("IvyLab: NVIDIA profile left unchanged");
         });
     }
     // SAFETY: a hardware adapter and feature buffers of the indicated sizes.
@@ -17369,6 +17375,14 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            // One compact record per real present, independent of the hitch threshold.
+            static LAB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *LAB.get_or_init(|| std::env::var_os("IVY_FRAME_LOG").is_some()) {
+                let (inline, sleep) = crate::list::thin::lab_drain();
+                let seq = LAB_PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::info!("IVYFRAME {} {} {} {} {} {} {} {} {}", dt_us, frame_draws,
+                    h_us[HITCH_THIN_WAIT], inline, sleep, h_us[HITCH_PREP], h_us[HITCH_GPU_WAIT], h_us[HITCH_PSO_WAIT], seq);
+            }
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.

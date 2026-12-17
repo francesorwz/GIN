@@ -841,8 +841,27 @@ static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The title's transient pool is `[range.0, range.1)` of title memory: the
 /// check leaves it out ([`flipped`]).
 pub fn transient_pool(range: (usize, usize)) {
+    let old = published_range(&TRANSIENT);
+    if old.1 != 0 && old != range && let Some(copy) = FED.get() {
+        copy.ivy_grid_retire("transient pool changed");
+    }
     TRANSIENT[0].store(range.0 as u64, Ordering::Relaxed);
-    TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
+    TRANSIENT[1].store(range.1 as u64, Ordering::Release);
+}
+
+/// Only the known CPU-published transient pool, after the title has
+/// identified the card-owned frame heaps. Fail closed before first flip.
+pub(crate) fn ivy_grid_cpu_range(at: u64, bytes: u64) -> bool {
+    ivy_grid_inside(at, bytes, published_range(&TRANSIENT))
+        && holds(at, bytes)
+        && !touches_cards_own(at, bytes)
+}
+
+fn ivy_grid_inside(at: u64, bytes: u64, (start, end): (usize, usize)) -> bool {
+    start != 0
+        && at >= start as u64
+        && bytes != 0
+        && at.checked_add(bytes).is_some_and(|to| to <= end as u64)
 }
 
 /// `LARP_HEAP_CHECK=1` (diagnostics builds): the check of what went up
@@ -2590,6 +2609,12 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         *shared = Some(Arc::new(joined.clone()));
         CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
     }
+    if let Some(copy) = FED.get()
+        && copy.ivy_grid_buffer().is_some()
+        && touches_card_ranges(copy.span().0, crate::shadow::IVY_GRID_END, &joined)
+    {
+        copy.ivy_grid_retire("card-owned prefix");
+    }
     CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
     feed().cards_own = joined;
 }
@@ -3813,7 +3838,28 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         lie(&queued, &chunks);
     }
     const STACK_COPIES: usize = 128;
-    if queued.len() <= STACK_COPIES {
+    // Replay only the prefix of the already ordered uploads, from their
+    // staging sources (never from title memory or GPU readback). A second
+    // destination automatically selects the normal copy plan over heap
+    // scatter. Both resources share the same completion and queue waits.
+    let prefix = FED.get().and_then(|fed| fed.ivy_grid_buffer())
+        .filter(|_| queued.iter().any(|q| q.at < crate::shadow::IVY_GRID_END));
+    if let Some(prefix) = prefix {
+        let mut copies: smallvec::SmallVec<[CopyUp<&ID3D12Resource>; 32]> =
+            smallvec::SmallVec::with_capacity(queued.len());
+        for q in &queued {
+            let from = q.source.buffer(&chunks);
+            copies.push(CopyUp {
+                class: CopyClass::Heap, to: &buffer, from, offset: q.offset, at: q.at, len: q.len,
+            });
+            if let Some((at, len)) = crate::shadow::ivy_grid_upload(q.at, q.len) {
+                copies.push(CopyUp {
+                    class: CopyClass::Heap, to: prefix, from, offset: q.offset, at, len,
+                });
+            }
+        }
+        send(&copies);
+    } else if queued.len() <= STACK_COPIES {
         const { assert!(!std::mem::needs_drop::<CopyUp<&ID3D12Resource>>()); }
         let mut stack = [const { std::mem::MaybeUninit::<CopyUp<&ID3D12Resource>>::uninit() }; STACK_COPIES];
         for (dst, q) in stack.iter_mut().zip(queued.iter()) {
@@ -4560,6 +4606,20 @@ mod coalesce_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ivy_grid_requires_a_published_cpu_owned_interval() {
+        assert!(!ivy_grid_inside(100, 12, (0, 0)));
+        assert!(!ivy_grid_inside(100, 12, (0, 200)));
+        assert!(!ivy_grid_inside(99, 12, (100, 200)));
+        assert!(!ivy_grid_inside(100, 0, (100, 200)));
+        assert!(!ivy_grid_inside(189, 12, (100, 200)));
+        assert!(!ivy_grid_inside(u64::MAX - 1, 12, (100, usize::MAX)));
+        assert!(ivy_grid_inside(188, 12, (100, 200)));
+        assert!(touches_card_ranges(188, 12, &[]));
+        assert!(touches_card_ranges(188, 12, &[(199, 256)]));
+        assert!(!touches_card_ranges(188, 12, &[(200, 256)]));
+    }
 
     #[test]
     fn card_reads_before_the_first_flip_are_conservative_except_for_empty_reads() {

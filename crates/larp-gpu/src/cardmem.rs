@@ -123,7 +123,9 @@ impl Figures {
     /// of it, at least [`MARGIN_LEAST`].
     /// (LarpCity PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let floor = *FLOOR.get_or_init(|| if std::env::var_os("IVY_VRAM_GUARD").is_some() { 768 << 20 } else { MARGIN_LEAST });
+        self.budget.saturating_sub((self.budget / 32).max(floor))
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.

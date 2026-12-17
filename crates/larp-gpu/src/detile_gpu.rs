@@ -332,6 +332,13 @@ pub(crate) fn prepare(
     if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize {
         return None;
     }
+    let m = &layout.mips[mip as usize];
+    let bytes = u64::from(m.width) * u64::from(m.height) * u64::from(layout.desc.element_bytes);
+    let medium = bytes < 64 * 1024;
+    if medium && (crate::cardmem::pressure_level() != 0
+        || source.len() as u64 != bytes || !batch_enabled()) {
+        return None;
+    }
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
     // The last row may omit trailing pitch padding. Check the shader's
     // actual stores against the same footprint we reserve and later copy.
@@ -341,10 +348,14 @@ pub(crate) fn prepare(
     if row > pitch || last.checked_add(row)? > output_bytes {
         return None;
     }
+    if medium && !crate::ivy_stream::medium_allowed() {
+        return None;
+    }
     let (output, output_at, scratch) = output_buffer(output_bytes, make_scratch)?;
     let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
+    crate::ivy_stream::counted(medium);
     footprint.Offset = output_at;
     Some(Prepared {
         raw,
@@ -553,6 +564,10 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
 /// Only layouts whose addresses the format library can calculate are eligible.
 /// The caller retains the CPU detile path for every other layout.
 pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
+    supports_with(layout, mip, crate::ivy_stream::enabled())
+}
+
+fn supports_with(layout: &Layout, mip: u32, medium: bool) -> bool {
     let d = &layout.desc;
     let Some(m) = layout.mips.get(mip as usize) else {
         return false;
@@ -567,8 +582,15 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
         && !d.swizzle.xor()
         && layout.addressable()
         && m.tail.is_none()
-        && u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) >= 64 * 1024
-        && u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) >= 64 * 1024
+        && {
+            let bytes = u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes);
+            let stored = u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes);
+            (bytes >= 64 * 1024 && stored >= 64 * 1024)
+                || (medium && (32 * 1024..64 * 1024).contains(&bytes)
+                    && m.pitch == m.width && m.rows == m.height
+                    && matches!(d.swizzle, Swizzle::SW_256B_S | Swizzle::SW_256B_D
+                        | Swizzle::SW_4KB_S | Swizzle::SW_4KB_D))
+        }
 }
 
 #[cfg(test)]
@@ -818,6 +840,21 @@ mod tests {
             swizzle,
         })
         .expect("valid test layout")
+    }
+
+    #[test]
+    fn ivy_32k_is_opt_in_and_excludes_padded_or_small_mips() {
+        for sw in [Swizzle::SW_256B_S, Swizzle::SW_256B_D, Swizzle::SW_4KB_S, Swizzle::SW_4KB_D] {
+            for (w, h, b) in [(256, 256, 8), (256, 128, 16)] {
+                let l = layout_with(sw, Dimension::Tex2d, w, h, 1, b, 1);
+                assert!(!supports_with(&l, 0, false));
+                assert!(supports_with(&l, 0, true), "{sw:?} {b}");
+                let small = layout_with(sw, Dimension::Tex2d, 128, 128, 1, b, 1);
+                assert!(!supports_with(&small, 0, true));
+                let padded = layout_with(sw, Dimension::Tex2d, 260, h, 1, b, 1);
+                assert!(!supports_with(&padded, 0, true));
+            }
+        }
     }
 
     #[test]

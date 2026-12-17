@@ -190,6 +190,8 @@ pub(crate) struct Shadow {
 /// lines for the aliases, issue #266).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    /// An independent copy of a small CPU-authored prefix, never an alias.
+    ivy: Option<IvyGrid>,
     /// The heap's bytes: the copy's buffer's.
     bytes: u64,
     /// Where the CPU maps the copy's buffer, when it is in card memory
@@ -198,6 +200,57 @@ struct Lines {
     /// By line: the buffer from that line to the heap's end. Made at the
     /// first view that needs the line and kept while the copy stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+}
+
+/// The ordinary 64 KiB alias at line 2 is too late for a transient
+/// R32G32B32 view at offset 109040 (8 mod 12). A 16 byte prefix moves
+/// such offsets onto a whole element without rounding an address, while
+/// preserving the alignment of the upload. Only the first 256 KiB of one
+/// heap, and only if the CPU is its authority. Not for UAVs.
+const IVY_GRID_BYTES: u64 = 256 << 10;
+const IVY_GRID_PAD: u64 = 16;
+pub(crate) const IVY_GRID_END: u64 = IVY_GRID_BYTES - IVY_GRID_PAD;
+
+struct IvyGrid {
+    copy: ID3D12Resource,
+    retired: AtomicBool,
+}
+
+fn ivy_grid_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("IVY_GRID_FIX").is_some_and(|v| v == "1"))
+}
+
+fn ivy_grid_make(mapped: usize, len: u64) -> Option<IvyGrid> {
+    if !ivy_grid_on() || mapped != 0 || len < IVY_GRID_END {
+        return None;
+    }
+    let f = crate::cardmem::figures()?;
+    if f.target().saturating_sub(f.used) < IVY_GRID_BYTES || !crate::cardmem::may_place(IVY_GRID_BYTES) {
+        return None;
+    }
+    let copy = host()?.uav_buffer(crate::hostmem::Pool::FedHeap, IVY_GRID_BYTES)?;
+    crate::host::name(&copy, || "Ivy transient SRV prefix".into());
+    tracing::info!("Ivy grid: independent 256 KiB prefix, same uploads as fed heap");
+    Some(IvyGrid { copy, retired: AtomicBool::new(false) })
+}
+
+/// Destination and length of a second copy from the *same* staged
+/// source bytes. Uploads that start beyond the prefix need no work.
+pub(crate) fn ivy_grid_upload(at: u64, len: u64) -> Option<(u64, u64)> {
+    let bytes = len.min(IVY_GRID_END.saturating_sub(at));
+    (bytes != 0).then(|| (IVY_GRID_PAD + at, bytes))
+}
+
+/// Width is bounded by the actual request too, so with_slack cannot
+/// expose the next object or any unmirrored bytes.
+fn ivy_grid_span(offset: u64, len: u64, first: u64, count: u32) -> Option<(u64, u64)> {
+    if count == 0 || offset >= 2 * 65536 || offset % 12 != 8 {
+        return None;
+    }
+    let bytes = first.checked_add(u64::from(count))?.checked_mul(12)?;
+    let start = IVY_GRID_PAD + offset;
+    (bytes <= len && bytes <= IVY_GRID_BYTES - start).then(|| (start, start + bytes))
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2625,7 +2678,8 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
+        let ivy = ivy_grid_make(mapped, len);
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped, ivy });
         Some(shadow)
     }
 
@@ -2639,6 +2693,60 @@ impl Shadow {
     /// grid ([`Shadow::on_element`]): the fed heap.
     pub(crate) fn has_grids(&self) -> bool {
         self.lines.is_some()
+    }
+
+    /// The initial fill and every later announcement are mirrored from
+    /// the exact same staging cuts. The fed Shadow lives for the run, so
+    /// an invalidation cannot free resources from under recorded lists.
+    pub(crate) fn ivy_grid_buffer(&self) -> Option<&ID3D12Resource> {
+        Some(&self.lines.as_ref()?.ivy.as_ref()?.copy)
+    }
+
+    /// Never re-enable on a later flip. Bytes written by a shader do not
+    /// come back through the upload path. Drop staged descriptor answers
+    /// and block new ones when the ownership contract changes.
+    pub(crate) fn ivy_grid_retire(&self, why: &'static str) {
+        if let Some(grid) = self.lines.as_ref().and_then(|lines| lines.ivy.as_ref())
+            && !grid.retired.swap(true, Ordering::AcqRel)
+        {
+            crate::descriptor::stage::changed(self.start, self.start + IVY_GRID_END);
+            tracing::warn!(why, "Ivy grid: prefix retired");
+        }
+    }
+
+    /// Called only after the normal placement failed on a typed 12-byte
+    /// SRV. No address truncation, reinterpretation or partial recovery.
+    pub(crate) fn ivy_grid_srv(
+        &self,
+        address: u64,
+        len: u64,
+        first: u64,
+        count: u32,
+    ) -> Option<(ID3D12Resource, u64, u64)> {
+        if !ivy_grid_on() {
+            return None;
+        }
+        let offset = self.offset_in(address)?;
+        let span = ivy_grid_span(offset, len, first, count);
+        let grid = self.lines.as_ref().and_then(|lines| lines.ivy.as_ref());
+        let eligible = self.fed && span.is_some_and(|(at, width)| {
+            crate::heapfeed::ivy_grid_cpu_range(address, width - at)
+        });
+        let recovered = eligible && grid.is_some_and(|g| !g.retired.load(Ordering::Acquire));
+        static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let n = COUNTS[usize::from(recovered)].fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                recovered, n, offset, len, first, count, fed = self.fed, window = self.window,
+                mirror = grid.is_some(), fits = span.is_some(), eligible,
+                "Ivy grid: stride-12 SRV"
+            );
+        }
+        if !recovered {
+            return None;
+        }
+        let (at, width) = span?;
+        Some((grid?.copy.clone(), at, width))
     }
 
     /// A host buffer showing the copy's bytes in which title address
@@ -2801,6 +2909,12 @@ impl Shadow {
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
         if self.fed {
+            if self.ivy_grid_buffer().is_some()
+                && address < self.start + IVY_GRID_END
+                && address.saturating_add(len) > self.start
+            {
+                self.ivy_grid_retire("shader writes");
+            }
             list.hold_copy(self);
             return;
         }
@@ -6171,6 +6285,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     crate::host::MADE[3].fetch_add(size, Ordering::Relaxed);
     let lines = Lines {
         heap,
+        ivy: None,
         // The copy's own bytes: aliases past them would read the spare
         // lines, never the copy (as the fed heap's: no undefined bytes).
         bytes: size,
@@ -6724,6 +6839,54 @@ mod card_dirty_tests {
 #[cfg(test)]
 mod taken_memory_tests {
     use super::*;
+
+    #[test]
+    fn ivy_grid_offsets_preserve_all_requested_bytes() {
+        // SRV offsets observed on G, A1 and Rev8. No rounding to stride.
+        for offset in [109040, 95120, 99344] {
+            let (at, width) = ivy_grid_span(offset, 1024, 2, 64).unwrap();
+            assert_eq!(at % 12, 0);
+            assert_eq!(at / 12 * 12 + 2 * 12 - IVY_GRID_PAD, offset + 2 * 12);
+            assert_eq!(width, at + 66 * 12);
+        }
+        for offset in 0..2 * 65536 {
+            assert_eq!(ivy_grid_span(offset, 12, 0, 1).is_some(), offset % 12 == 8);
+        }
+    }
+
+    #[test]
+    fn ivy_grid_rejects_partial_empty_oversized_and_overflow_views() {
+        assert!(ivy_grid_span(109040, 11, 0, 1).is_none());
+        assert!(ivy_grid_span(109040, 12, 1, 1).is_none());
+        assert!(ivy_grid_span(109040, 12, 0, 0).is_none());
+        assert!(ivy_grid_span(109040, u64::MAX, u64::MAX, 1).is_none());
+        assert!(ivy_grid_span(109040, u64::MAX, u64::MAX / 12, 1).is_none());
+        assert!(ivy_grid_span(109040, u64::MAX, 0, u32::MAX).is_none());
+        assert!(ivy_grid_span(131072, 12, 0, 1).is_none());
+        assert!(ivy_grid_span(u64::MAX, 12, 0, 1).is_none());
+    }
+
+    #[test]
+    fn ivy_grid_replays_initial_fill_and_overlapping_rewrites_byte_for_byte() {
+        const CAP: usize = IVY_GRID_BYTES as usize;
+        const PAD: usize = IVY_GRID_PAD as usize;
+        let mut primary = vec![0u8; CAP + 32];
+        let mut copy = vec![0u8; CAP];
+        for (i, (start, len)) in [
+            (0, CAP + 32), (109040, 128), (109051, 20), (CAP - 32, 48),
+            (CAP - PAD, PAD), (CAP, 32), (0, 0),
+        ].into_iter().enumerate() {
+            let source: Vec<u8> = (0..len).map(|j| (j * 17 + i + 1) as u8).collect();
+            primary[start..start + len].copy_from_slice(&source);
+            if let Some((dst, bytes)) = ivy_grid_upload(start as u64, len as u64) {
+                copy[dst as usize..(dst + bytes) as usize].copy_from_slice(&source[..bytes as usize]);
+            }
+            assert_eq!(copy[..PAD], [0; PAD]);
+            assert_eq!(primary[..CAP - PAD], copy[PAD..]);
+        }
+        assert_eq!(ivy_grid_upload(u64::MAX, u64::MAX), None);
+        assert_eq!(ivy_grid_upload(IVY_GRID_END - 1, u64::MAX), Some((IVY_GRID_BYTES - 1, 1)));
+    }
 
     #[test]
     fn loose_window_hit_shares_the_guard_and_keeps_the_copy_alive() {

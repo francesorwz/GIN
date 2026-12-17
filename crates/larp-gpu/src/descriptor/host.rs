@@ -4062,7 +4062,13 @@ fn buffer_srv_on(
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
-            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten().or_else(|| {
+                if typed && element == 12 && desc.Format == DXGI_FORMAT_R32G32B32_FLOAT {
+                    shadow.ivy_grid_srv(address, len, buffer.FirstElement, buffer.NumElements)
+                } else {
+                    None
+                }
+            });
             let Some((grid, at, bytes)) = grid else {
                 once!(
                     offset,

@@ -10,6 +10,8 @@ mod first_person_fov;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod ivy_bridge;
+mod ivy_bridge_rewriter;
 mod mips;
 mod mods;
 mod pieces;
@@ -279,6 +281,10 @@ fn main() -> Result<()> {
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {
         fn drop(&mut self) {
+            let intervals = larp_gpu::lab_present_intervals();
+            if intervals > 0 {
+                tracing::info!("IVYTOTAL {}", intervals);
+            }
             larp_core::logging::flush();
         }
     }

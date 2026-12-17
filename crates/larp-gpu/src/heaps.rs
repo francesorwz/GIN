@@ -395,6 +395,7 @@ pub(crate) fn second() {
         crate::pager::reclaim_kept();
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
+    crate::ivy_stream::tick(ram, headroom, video);
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();

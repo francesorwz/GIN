@@ -565,6 +565,8 @@ struct Lanes {
     busy_primaries: usize,
     /// No backlog probes when no burst worker started.
     burst_threshold: Option<usize>,
+    // GIN 2: wake a helper earlier only while both primary readers are occupied.
+    early_burst: bool,
     /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
     finished_waiters: usize,
 }
@@ -730,6 +732,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 primary_workers: 0,
                 busy_primaries: 0,
                 burst_threshold: None,
+                early_burst: false,
                 finished_waiters: 0,
             }),
             work: Condvar::new(),
@@ -750,6 +753,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             }
         };
         let mut slot = 0;
+        let burst = if std::env::var_os("IVY_NO_BURST").is_some() { 0 } else { burst };
         let (started, burst_started) = spawn_workers(workers, burst, |i, helper| {
             let name = if helper { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
             let reader = (slot, workers + burst);
@@ -763,15 +767,19 @@ fn scheduler() -> Option<&'static Scheduler> {
             slot += usize::from(started);
             started
         })?;
+        let early_burst = started == 2 && burst_started > 0 && parallelism <= 12 && ecores < 4
+            && std::env::var("IVY_EARLY_BURST").as_deref() == Ok("1");
         {
             let mut lanes = scheduler.lock();
             lanes.primary_workers = started;
             lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+            lanes.early_burst = early_burst;
         }
         tracing::info!(
             workers = started,
             requested = workers,
             burst = burst_started,
+            early_burst,
             "dstorage: workers"
         );
         #[cfg(feature = "diagnostics")]
@@ -981,6 +989,9 @@ impl Lanes {
     fn burst_needed(&self) -> bool {
         let Some(threshold) = self.burst_threshold else { return false };
         let busy = self.busy_primaries >= self.primary_workers;
+        // Do not wake the second helper for the last ordinary request. High
+        // priority lanes still have the original single-request exception.
+        let threshold = if self.early_burst && busy { threshold.min(2) } else { threshold };
         let mut waiting = 0;
         self.lanes.values().any(|lane| {
             waiting += lane.reads.len();
@@ -2224,6 +2235,7 @@ mod queue_tests {
             primary_workers: 2,
             busy_primaries: 0,
             burst_threshold: Some(4),
+            early_burst: false,
             finished_waiters: 0,
         }
     }
@@ -2349,6 +2361,40 @@ mod queue_tests {
         lanes.finish(&urgent, Ok(()));
         lanes.finish(&p1, Ok(()));
         lanes.finish(&p2, Ok(()));
+    }
+
+    #[test]
+    fn gin2_early_burst_requires_two_waiting_and_both_primaries_busy() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.early_burst = true;
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        for _ in 0..3 { push_read(&mut lanes, 1, 1 << 20); }
+        assert!(!lanes.burst_needed());
+        let first = lanes.start().unwrap();
+        assert!(!lanes.burst_needed());
+        let second = lanes.start().unwrap();
+        assert!(!lanes.burst_needed());
+        push_read(&mut lanes, 1, 1 << 20);
+        assert!(lanes.burst_needed());
+        let extra = lanes.start_for(true, &Condvar::new()).unwrap();
+        assert!(!lanes.burst_needed());
+        for job in [first, second, extra] { lanes.finish(&job, Ok(())); }
+        let last = lanes.start().unwrap();
+        lanes.finish(&last, Ok(()));
+        assert_eq!(lanes.busy_primaries, 0);
+        assert_eq!(lanes.staged, 0);
+    }
+
+    #[test]
+    fn gin2_early_burst_respects_disabled_helpers_and_urgent_lanes() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.early_burst = true;
+        lanes.lanes.insert(2, Lane::new(1, 16));
+        lanes.busy_primaries = lanes.primary_workers;
+        push_read(&mut lanes, 2, 1 << 20);
+        assert!(lanes.burst_needed());
+        lanes.burst_threshold = None;
+        assert!(!lanes.burst_needed());
     }
 
     fn test_req(source_size: u32, options: u64) -> Request {

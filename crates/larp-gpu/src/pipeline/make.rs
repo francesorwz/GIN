@@ -980,9 +980,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         return made.as_ref();
     }
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
         if !p.computes() {
@@ -994,7 +994,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
-    wait_until_ready(p, frame);
+    wait_until_ready(p, frame, first);
     let result = p.made.get();
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {
@@ -1015,7 +1015,50 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     result?.as_ref()
 }
 
-fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
+// One-based so frame zero can claim a slot, without letting late recorders
+// from older frames reset the current frame's shared budget.
+fn ivy_geometry_reserve(last: &AtomicU64, frame: u64, budget: Duration) -> bool {
+    let token = frame.saturating_add(1);
+    !budget.is_zero() && last.fetch_max(token, Ordering::Relaxed) < token
+}
+
+fn ivy_geometry_budget(value: Option<&str>) -> Duration {
+    let ms = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+    Duration::from_millis(ms.min(4))
+}
+
+// Give a worker a chance to publish a hot blob before skipping its very
+// first draw. Never take over driver compilation on the recording thread.
+fn ivy_geometry_grace(p: &Pending, frame: u64) {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static TRIES: AtomicU64 = AtomicU64::new(0);
+    static READY: AtomicU64 = AtomicU64::new(0);
+    let budget = *BUDGET.get_or_init(|| {
+        ivy_geometry_budget(std::env::var("LARP_IVY_GEOMETRY_WAIT_MS").ok().as_deref())
+    });
+    if !ivy_geometry_reserve(&LAST, frame, budget) {
+        return;
+    }
+    let started = Instant::now();
+    until_made(p, budget);
+    let us = started.elapsed().as_micros() as u64;
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, us);
+    #[cfg(feature = "diagnostics")]
+    p.evidence.budget_wait_us.fetch_add(us, Ordering::Relaxed);
+    let tries = TRIES.fetch_add(1, Ordering::Relaxed) + 1;
+    if p.made.get().is_some_and(Option::is_some) {
+        READY.fetch_add(1, Ordering::Relaxed);
+    }
+    if tries.is_power_of_two() {
+        tracing::info!(
+            tries, ready = READY.load(Ordering::Relaxed), budget_ms = budget.as_millis() as u64,
+            "ivy: first-use geometry waits"
+        );
+    }
+}
+
+fn wait_until_ready(p: &Arc<Pending>, frame: u64, first: bool) {
     if p.culls() {
         wait_for(p, frame);
     } else if p.slow.load(Ordering::Relaxed) {
@@ -1025,8 +1068,12 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
         // pipeline (`draw::State::quad_pipeline`) while workers finish building
         // them (#1640), eliminating multi-second title-thread stalls.
         let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
-        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
-            wait_for(p, frame);
+        if !skip_quad {
+            if !p.is_async_geometry() || wait_all_graphics() {
+                wait_for(p, frame);
+            } else if first && p.base.is_none() && p.made.get().is_none() {
+                ivy_geometry_grace(p, frame);
+            }
         }
     } else {
         wait(p, frame);
@@ -3802,7 +3849,7 @@ mod tests {
         // A second request must leave the slow job for a worker, even if
         // it could otherwise be claimed for synchronous compilation.
         p.queue_state.store(REQUESTED, Ordering::Relaxed);
-        wait_until_ready(&p, 43);
+        wait_until_ready(&p, 43, true);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), REQUESTED);
         assert!(p.made.get().is_none());
 
@@ -3907,6 +3954,33 @@ mod tests {
         assert!(pending.dropped.lock().unwrap().is_some());
         pending.make_with(|_| panic!("test interrupted publication"));
         assert!(pending.dropped.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn ivy_geometry_budget_is_opt_in_and_capped() {
+        for value in [None, Some(""), Some("0"), Some("-1"), Some("abc")] {
+            assert_eq!(ivy_geometry_budget(value), Duration::ZERO);
+        }
+        assert_eq!(ivy_geometry_budget(Some(" 2 ")), Duration::from_millis(2));
+        assert_eq!(ivy_geometry_budget(Some("500")), Duration::from_millis(4));
+    }
+
+    #[test]
+    fn ivy_geometry_one_slot_across_recorders_and_no_rewind() {
+        let last = AtomicU64::new(0);
+        let budget = Duration::from_millis(2);
+        assert!(!ivy_geometry_reserve(&last, 0, Duration::ZERO));
+        assert!(ivy_geometry_reserve(&last, 0, budget));
+        assert!(!ivy_geometry_reserve(&last, 0, budget));
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| ivy_geometry_reserve(&last, 7, budget)))
+                .collect();
+            assert_eq!(workers.into_iter().map(|w| w.join().unwrap()).filter(|won| *won).count(), 1);
+        });
+        assert!(!ivy_geometry_reserve(&last, 6, budget));
+        assert!(!ivy_geometry_reserve(&last, 7, budget));
+        assert!(ivy_geometry_reserve(&last, 8, budget));
     }
 
     #[test]

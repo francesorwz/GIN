@@ -718,13 +718,24 @@ impl StreamPressure {
 
 #[inline]
 fn stream_pressure() -> Pressure {
-    stream().pressure()
+    let raw = stream().pressure();
+    if crate::ivy_stream::p2() { ivy_pressure(raw) } else { raw }
+}
+
+// With three translators keep two background workers during a sustained
+// backlog. Do not force all new lists onto the title thread (Critical).
+fn ivy_pressure(raw: Pressure) -> Pressure {
+    match raw {
+        Pressure::Critical => Pressure::Active,
+        _ => Pressure::Calm,
+    }
 }
 
 /// Called with the DirectStorage scheduler locked. Never acquire READY or
 /// initialize the device here. Keep the timestamp so queue age keeps advancing.
 /// Returns the same feature switch for the reader's urgent boost.
 pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instant>, urgent: bool) -> bool {
+    crate::ivy_stream::queue(waiting, oldest, urgent);
     let enabled = stream_enabled();
     if enabled {
         let bus = stream();
@@ -1167,6 +1178,29 @@ fn background_limit(n: usize, pressure: Pressure) -> usize {
     if pressure == Pressure::Calm { n } else { (n / 2).clamp(1, 3) }
 }
 
+fn ivy_background_limit(n: usize, pressure: Pressure, p2: bool) -> usize {
+    if p2 && n == 3 && pressure == Pressure::Active { 2 }
+    else { background_limit(n, pressure) }
+}
+
+#[test]
+fn ivy_p2_backlog_keeps_translation_parallel() {
+    let bus = StreamPressure::default();
+    bus.publish(3, 100, false);
+    let sample = |now| ivy_pressure(bus.sample(now, true, true));
+    assert_eq!(ivy_background_limit(3, sample(139), true), 3);
+    let pressure = sample(140);
+    assert_eq!(ivy_background_limit(3, pressure, true), 2);
+    assert_eq!(ivy_background_limit(3, pressure, false), 1);
+    assert!(!translate_inline(true, false, || pressure));
+    assert!(translate_inline(false, false, || pressure));
+    bus.publish(0, 0, false);
+    assert_eq!(sample(150), Pressure::Active);
+    assert_eq!(sample(350), Pressure::Calm);
+    bus.publish(1, 400, true);
+    assert_eq!(sample(415), Pressure::Active);
+}
+
 fn boost_cap(logical: usize, n: usize, pressure: Pressure) -> usize {
     if pressure == Pressure::Calm { n } else {
         (logical / 2).saturating_sub(1).clamp(1, n)
@@ -1563,7 +1597,7 @@ impl Recording {
                             && !wake && inner.has_pending() && !self.required.load(Acquire)
                             && self.waiters.load(Acquire) == 0 && SUBMITTING.load(Acquire) == 0
                         {
-                            let limit = background_limit(threads(), stream_pressure());
+                            let limit = ivy_background_limit(threads(), stream_pressure(), crate::ivy_stream::p2());
                             if ACTIVE_WORKERS.load(Acquire) > limit
                                 && let Ok(mut ready) = READY.try_lock()
                                 && active.yield_excess(limit)
@@ -1784,7 +1818,7 @@ fn start() {
                     loop {
                         let submitting = SUBMITTING.load(Acquire) != 0;
                         let capped = !ready.queue.is_empty() && !submitting
-                            && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
+                            && ACTIVE_WORKERS.load(Acquire) >= ivy_background_limit(n, stream_pressure(), crate::ivy_stream::p2());
                         if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
@@ -1903,6 +1937,40 @@ fn largest_first() -> bool {
     })
 }
 
+// Cache each changing key once. Tiny batches fit entirely on stack with a
+// stable insertion sort. Swaps move Arcs without touching their refcounts.
+fn ivy_order<T>(items: &mut [T], mut key: impl FnMut(&T) -> (bool,u64)) {
+    if items.len() > 8 {
+        items.sort_by_cached_key(|r| std::cmp::Reverse(key(r)));
+        return;
+    }
+    let mut keys = [(false,0u64); 8];
+    for (slot, r) in keys.iter_mut().zip(items.iter()) { *slot = key(r); }
+    for i in 1..items.len() {
+        let mut j = i;
+        while j > 0 && keys[j - 1] < keys[j] {
+            keys.swap(j, j - 1);
+            items.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+}
+
+#[test]
+fn ivy_stable_order_matches_upstream_and_samples_each_key_once() {
+    for n in 0..=32 {
+        for seed in 0..11 {
+            let mut v: Vec<_> = (0..n).map(|id| ((id*seed % 4 == 0, (id+seed)%5),id)).collect();
+            let mut expected = v.clone();
+            expected.sort_by_cached_key(|x| std::cmp::Reverse(x.0));
+            let mut seen = 0;
+            ivy_order(&mut v, |r| { seen += 1; r.0 });
+            assert_eq!(v,expected);
+            assert_eq!(seen,n);
+        }
+    }
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
@@ -1911,7 +1979,11 @@ fn promote_pending(
     by_size: bool,
 ) -> (Option<Arc<Recording>>, usize) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
-        pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+        if crate::ivy_stream::enabled() {
+            ivy_order(pending, |r| work_key(r, by_size));
+        } else {
+            pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+        }
     }
     if pending.len() >= 16 {
         // Pending holds the pointers live. Rank duplicates by their first slot.
@@ -1964,6 +2036,17 @@ fn promote_pending(
     (first, wake)
 }
 
+type LabScratch = (Vec<Option<Arc<Recording>>>, Vec<Arc<Recording>>);
+thread_local! {
+    static LAB_BATCH: std::cell::Cell<LabScratch> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+static LAB_INLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAB_SLEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn lab_drain() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (LAB_INLINE.swap(0, Relaxed), LAB_SLEEP.swap(0, Relaxed))
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1975,6 +2058,11 @@ fn promote_pending(
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
+    // Aggregate only the caller's work and blocking time. Per-recording
+    // trace allocation and cycle sampling must remain off in normal runs.
+    static FRAME_LOG: OnceLock<bool> = OnceLock::new();
+    let frame_log = *FRAME_LOG.get_or_init(|| std::env::var_os("IVY_FRAME_LOG").is_some());
+    let measure = frame_log || threshold != 0;
     let prioritize = early_priority();
     let by_size = largest_first();
     let demand_boost = priority_mode() == PriorityMode::Demand;
@@ -1984,8 +2072,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let reuse = *REUSE.get_or_init(|| std::env::var_os("IVY_BATCH_REUSE").is_some());
+    // Take ownership so nested submissions never share a live borrow.
+    let (mut slots, mut pending): LabScratch = if reuse {
+        LAB_BATCH.try_with(|s| s.take()).unwrap_or_default()
+    } else { Default::default() };
+    slots.reserve(lists.len());
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -2033,7 +2126,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
         let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
+            let start = measure.then(std::time::Instant::now);
             rec.run_guarded();
             if let Some(start) = start {
                 inline_us += start.elapsed().as_micros() as u64;
@@ -2086,7 +2179,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
-                let start = (threshold != 0).then(std::time::Instant::now);
+                let start = measure.then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
                     check_ready = true;
@@ -2107,7 +2200,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     // Resolve placeholders in submission order in the original output buffer.
     // Only a missing translated list removes a slot, so written never passes i.
     let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
+    for (i, slot) in slots.drain(..).enumerate() {
         let list = match slot {
             None => out[i],
             Some(recording) => {
@@ -2122,6 +2215,14 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         written += 1;
     }
     out.truncate(written);
+    if reuse && slots.capacity() <= 4096 && pending.capacity() <= 4096 {
+        pending.clear();
+        let _ = LAB_BATCH.try_with(|s| s.set((slots, pending)));
+    }
+    if frame_log {
+        if inline_us != 0 { LAB_INLINE.fetch_add(inline_us, std::sync::atomic::Ordering::Relaxed); }
+        if sleep_us != 0 { LAB_SLEEP.fetch_add(sleep_us, std::sync::atomic::Ordering::Relaxed); }
+    }
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {

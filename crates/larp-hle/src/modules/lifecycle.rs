@@ -323,6 +323,12 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::dlss::nr::clean_exit(0);
+    // TerminateProcess bypasses the guard in main. Emit the actual count
+    // after the title's normal save drain and before the log is closed.
+    let intervals = larp_gpu::lab_present_intervals();
+    if intervals > 0 {
+        tracing::info!("IVYTOTAL {}", intervals);
+    }
     larp_core::logging::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };

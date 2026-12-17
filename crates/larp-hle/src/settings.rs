@@ -899,6 +899,37 @@ fn is_draw_scale_controlled(key: &str) -> bool {
     matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
 }
 
+fn ivy_small_cull(base: f64, scale: f64, native: bool) -> f64 {
+    if native || scale >= 1.0 { return base; }
+    if base > 0.0 { (base / scale).min(4.0) } else { ((1.0 - scale) * 2.5).clamp(0.0, 4.0) }
+}
+
+fn ivy_object_lod(base: f64, scale: f64, preserve: bool) -> f64 {
+    if base > 0.0 && !(preserve && scale < 1.0) {
+        (base * scale).clamp(0.15, 4.0)
+    } else {
+        base
+    }
+}
+
+#[test]
+fn ivy_cull_preserves_object_range_without_scaling_past_native() {
+    for base in [0.0, 0.125, 0.5, 1.0, 1.5, 3.5] {
+        assert_eq!(ivy_object_lod(base, 0.8, true), base);
+    }
+    assert_eq!(ivy_object_lod(1.0, 0.8, false), 0.8);
+    assert_eq!(ivy_object_lod(1.0, 1.5, true), 1.5);
+    assert_eq!(ivy_object_lod(3.0, 2.0, true), 4.0);
+}
+
+#[test]
+fn ivy_cull_preserves_captured_title_value() {
+    assert_eq!(ivy_small_cull(0.4, 0.8, true), 0.4);
+    assert_eq!(ivy_small_cull(0.4, 0.8, false), 0.5);
+    assert_eq!(ivy_small_cull(0.0, 0.8, true), 0.0);
+    assert_eq!(ivy_small_cull(0.4, 1.0, false), 0.4);
+}
+
 fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
     opts.iter()
         .find(|o| o.def.target == Target::DrawScale)
@@ -923,11 +954,15 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
             None => base,
             Some(s) => match o.def.key {
                 "lod_scale" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
-                    } else {
-                        base
+                    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let preserve = *KEEP.get_or_init(||
+                        std::env::var("IVY_OBJECT_LOD").as_deref() == Ok("1"));
+                    let applied = ivy_object_lod(base, s, preserve);
+                    if preserve {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::info!(base, applied, "GIN P2: object LOD"));
                     }
+                    applied
                 }
                 "grass_lod" => {
                     if base > 0.0 {
@@ -937,15 +972,9 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
                     }
                 }
                 "small_cull_threshold" => {
-                    if s < 1.0 {
-                        if base > 0.0 {
-                            (base / s).min(4.0)
-                        } else {
-                            ((1.0 - s) * 2.5).clamp(0.0, 4.0)
-                        }
-                    } else {
-                        base
-                    }
+                    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    ivy_small_cull(base, s, *KEEP.get_or_init(||
+                        std::env::var("IVY_NATIVE_CULL").as_deref() == Ok("1")))
                 }
                 _ => base,
             },

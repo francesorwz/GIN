@@ -527,6 +527,25 @@ impl Buffer {
     }
 }
 
+/// The inexpensive path reports the stage that declined the command even
+/// without full diagnostics. No retry or substitution of a different draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DropReason {
+    UnsupportedSignature,
+    NoHostList,
+    InvalidBuffers,
+    SkippedPipeline,
+    BuilderPipeline,
+    NoHostPipeline,
+    PipelineMismatch,
+    ArgumentsUnavailable,
+    CounterUnavailable,
+    HostAlignment,
+    ScratchUnavailable,
+    NoHostSignature,
+    PrepareFailed,
+}
+
 pub(crate) struct Records {
     pub buffer_start: u64,
     pub address: u64,
@@ -1097,6 +1116,18 @@ mod guarded_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_offset_520_is_a_valid_single_record() {
+        // Rev7+: a dropped indexed draw. Neither the stride nor the
+        // resource-relative offset requires adjustment or a wider alias.
+        let arguments = Buffer { base: 0x1_7bf2_0800, width: 10240, offset: 520 };
+        let spec = (1, 20, 1);
+        let r = records(spec, arguments, None).unwrap();
+        assert_eq!((r.address, r.bytes, r.counter), (0x1_7bf2_0a08, 20, None));
+        assert!(records(spec, Buffer { width: 539, ..arguments }, None).is_none());
+        assert!(records(spec, Buffer { offset: 522, ..arguments }, None).is_none());
+    }
 
     #[test]
     fn both_final_gathers_split_through_native_5k2k() {

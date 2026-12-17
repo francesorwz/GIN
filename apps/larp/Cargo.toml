@@ -12,6 +12,7 @@ name = "vodka"
 path = "src/main.rs"
 
 [dependencies]
+iced-x86.workspace = true
 larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
@@ -54,3 +55,6 @@ pgo-flush = []
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }

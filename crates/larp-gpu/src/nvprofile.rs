@@ -371,6 +371,7 @@ fn gpu_tests_leave_the_driver_profile_alone() {
 /// Before the host device is made: the setting is in this program's driver
 /// profile from here on (the module's comment). What was found or done is
 /// said in one line; a failure leaves the steps to the user.
+#[allow(dead_code)] // IvyLab never calls this automatic profile writer.
 pub(crate) fn apply() {
     let setting = format_args!("{SETTING:#010x}");
     match ensure() {

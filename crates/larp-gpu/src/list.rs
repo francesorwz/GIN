@@ -2803,7 +2803,8 @@ fn execute_indirect_with(
     };
     let source = buffer(arguments, offset);
     let counter = buffer(count, count_offset);
-    let mut ran = false;
+    use crate::indirect::DropReason;
+    let mut result = Err(DropReason::UnsupportedSignature);
     if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
@@ -2825,29 +2826,34 @@ fn execute_indirect_with(
                 counter.map(|b| b.width),
             ));
         }
+        result = Err(DropReason::NoHostList);
         let mut step = |list: &crate::host::HostList, s: &mut crate::draw::State| {
-            ran = records.take().is_some_and(|r| s.execute_indirect(list, spec, r));
+            result = records
+                .take()
+                .ok_or(DropReason::InvalidBuffers)
+                .and_then(|r| s.execute_indirect(list, spec, r));
             if kind != DISPATCH {
-                s.queried(list, ran);
+                s.queried(list, result.is_ok());
             }
         };
         run_state(&mut step);
     }
-    if ran {
-        return;
-    }
+    let Err(reason) = result else { return };
     #[cfg(feature = "diagnostics")]
     if !matches!(args, [[_, ..]]) {
         crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A missing pipeline on first bind must not hide an unrelated later
+    // failure of the same signature. Keep successful commands lock-free.
+    type Key = (usize, DropReason);
     thread_local! {
-        static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
+        static RECENT: [std::cell::Cell<Option<Key>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
-    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
-    let key = signature as usize;
+    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<Key>>> = std::sync::Mutex::new(None);
+    let key = (signature as usize, reason);
     let first = RECENT.with(|recent| {
-        let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
+        let index = ((((key.0 >> 4) ^ (reason as usize)) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
         let slot = &recent[index];
         if slot.replace(Some(key)) == Some(key) {
             return false;
@@ -2857,13 +2863,14 @@ fn execute_indirect_with(
     if first {
         tracing::warn!(
             stride,
+            ?reason,
             ?args,
             max,
             address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
             width = ?source.map(|b| b.width),
             offset,
             counted = !count.is_null(),
-            "indirect execution: dropped (said once per signature)"
+            "indirect execution: dropped (said once per signature and reason)"
         );
     }
 }
@@ -3325,7 +3332,7 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
-mod thin;
+pub(crate) mod thin;
 pub use thin::{set_stream_topology, update_dstorage_pressure};
 pub(crate) use thin::{DetileQueued, WorkerSlot, pack_owner, unpack_owner};
 

@@ -3091,7 +3091,9 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
 /// Install one eligibility detour for adaptive limits and/or diagnostics.
 /// Only diagnostics follow the other decisions. Call before the title runs.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
-    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1");
+    let mode = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").ok();
+    let hdd = mode.as_deref() == Some("hdd");
+    let adaptive = hdd || mode.as_deref() == Some("1");
     if !adaptive && !cfg!(feature = "diagnostics") {
         return;
     }
@@ -3133,8 +3135,8 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
             Ok(()) if i == 0 && adaptive => {
-                larp_gpu::frame::mip_limits::enable();
-                tracing::info!("hook: adaptive mip limits enabled at title+{:#x}", f.rva);
+                larp_gpu::frame::mip_limits::enable(hdd);
+                tracing::info!(hdd, "hook: adaptive mip limits enabled at title+{:#x}", f.rva);
             }
             Err(e) if i == 0 && adaptive => {
                 tracing::warn!("hook: adaptive mip limits unavailable, keeping native limits: {e}");

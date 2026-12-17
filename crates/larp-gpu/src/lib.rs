@@ -30,6 +30,7 @@ pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
+mod ivy_stream;
 mod refill;
 mod sparse;
 pub mod cardmem;
@@ -91,6 +92,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
+pub use host::lab_present_intervals;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
