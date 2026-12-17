@@ -1,4 +1,5 @@
 <div align="center">
+
 # GIN 2 · Ivy Bridge
 
 **Um Hub em português para testar o VODKA em PCs com processadores Intel sem AVX2.**
@@ -6,6 +7,7 @@
 [Código do GIN 2 RC1](https://github.com/francesorwz/GIN/releases/tag/v2.0.0-rc.1) · [Guia de instalação](#primeiro-uso) · [Compilar](gin/BUILD.md) · [English](#english)
 
 ![O GIN Hub com os perfis de imagem, CPU, geração de quadros e preparação de shaders](gin/Hub.png)
+
 </div>
 
 ## Por que o GIN existe

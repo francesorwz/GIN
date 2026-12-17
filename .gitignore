@@ -52,3 +52,20 @@ node_modules/
 /warm-manifest-v2-*.bin
 /blobs/
 /blobs-*/
+
+# GIN Hub. Never stage local configuration, saves, captures or reports.
+local.ini
+gin.lock
+rodando.lock
+Hub-preview.png
+/bancada/
+/Dados/
+/gin/bancada/
+/gin/Dados/
+/gin/cache/
+marcas-*.csv
+metricas-*.csv
+threads-*.csv
+Painel.html
+Rotas.csv
+__pycache__/
