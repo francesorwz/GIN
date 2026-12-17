@@ -4,7 +4,7 @@
 
 **Um Hub em português para testar o VODKA em PCs com processadores Intel sem AVX2.**
 
-[Código do GIN 2 RC1](https://github.com/francesorwz/GIN/releases/tag/v2.0.0-rc.1) · [Guia de instalação](#primeiro-uso) · [Compilar](gin/BUILD.md) · [English](#english)
+[Baixar para Windows x64](https://github.com/francesorwz/GIN/releases/download/v2.0.0-rc.1/GIN-2-RC1-Windows-x64.zip) · [Notas da versão](https://github.com/francesorwz/GIN/releases/tag/v2.0.0-rc.1) · [Instalar](#primeiro-uso) · [Compilar](gin/BUILD.md) · [English](#english)
 
 ![O GIN Hub com os perfis de imagem, CPU, geração de quadros e preparação de shaders](gin/Hub.png)
 
@@ -20,7 +20,7 @@ O GIN parte do [VODKA 0.7.7 de skuza](https://github.com/skuza-oss/vodka/release
 
 ## Primeiro uso
 
-1. Baixe o código-fonte da versão, extraia em uma pasta nova fora do diretório do jogo e siga o [guia de compilação](gin/BUILD.md). O comando de build prepara o Hub e o motor em `dist/GIN2`. A distribuição pública é exclusivamente em código-fonte.
+1. Baixe **[GIN-2-RC1-Windows-x64.zip](https://github.com/francesorwz/GIN/releases/download/v2.0.0-rc.1/GIN-2-RC1-Windows-x64.zip)** e extraia o pacote inteiro em uma pasta nova, fora do diretório do jogo. Ele já inclui o Hub e o motor. Para compilar por conta própria, escolha **Source code** e siga o [guia de compilação](gin/BUILD.md).
 2. Na pasta gerada, execute **Instalar runtimes.cmd** com acesso à internet. O script do VODKA verifica D3D12, DLSS, Streamline e SDL3. As bibliotecas de terceiros vêm dos respectivos fornecedores.
 3. Abra **GIN Hub.exe**. Clique em **Selecionar** e indique sua própria cópia local compatível. Em **Verificar instalação**, confira os arquivos e caminhos antes de prosseguir.
 4. **Aquecer shaders** é opcional. O total exato aparece depois da busca nos arquivos. Ao terminar, o Hub informa quantos shaders foram preparados. O modo rápido adia parte da compilação das pipelines para o uso.
@@ -64,8 +64,8 @@ O GIN nasce do trabalho de [skuza e colaboradores do VODKA](https://github.com/s
 
 O motor e o lançador de perfis usam Rust. O Hub usa C# e Windows Forms. Os relatórios opcionais usam Python. Os shaders de substituição usam HLSL. Veja [como compilar e validar](gin/BUILD.md), a [documentação do VODKA](README-VODKA.md) e a [licença GPL-3.0](LICENSE).
 
-Projeto independente. Não inclui o jogo, seus arquivos, saves, caches pessoais ou binários proprietários dos SDKs. Cada pessoa fornece sua própria cópia compatível, compila o programa e gera o próprio cache de shaders na sua máquina.
+Projeto independente. Não inclui o jogo, seus arquivos, saves, caches pessoais ou binários proprietários dos SDKs. Cada pessoa fornece sua própria cópia compatível, instala as bibliotecas e gera seu cache de shaders. Os shaders de substituição em `shader-replace` são compilados do código público do motor.
 
 ## English
 
-GIN 2 is an experimental Windows x64 fork of VODKA 0.7.7 for Ivy Bridge systems without AVX2. The Portuguese Hub offers offline checks, fast shader preparation, CPU and image profiles, and optional DLSS frame generation. Build the [source-only release](gin/BUILD.md) locally, then run **Instalar runtimes.cmd**, open **GIN Hub.exe** and select your own compatible game folder. Back up your saves before migration. This release candidate has offline validation only. Gameplay performance and visual quality remain unverified.
+GIN 2 is an experimental Windows x64 fork of VODKA 0.7.7 for Ivy Bridge systems without AVX2. The Portuguese Hub offers offline checks, fast shader preparation, CPU and image profiles, and optional DLSS frame generation. Extract the [Windows ZIP](https://github.com/francesorwz/GIN/releases/download/v2.0.0-rc.1/GIN-2-RC1-Windows-x64.zip) or [build from source](gin/BUILD.md). Run **Instalar runtimes.cmd**, open **GIN Hub.exe** and select your own compatible game folder. Back up your saves before migration. This release candidate has offline validation only. Gameplay performance and visual quality remain unverified.
